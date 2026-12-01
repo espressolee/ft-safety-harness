@@ -164,6 +164,96 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(ResultError, "drift"):
                 verify_result(output)
 
+    def test_worker_thread_traceback_on_exit_zero_is_underdetermined(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe = root / "thread_crash.py"
+            probe.write_text(
+                "import threading\n"
+                "def worker():\n"
+                "    raise AssertionError('worker invariant broken')\n"
+                "t = threading.Thread(target=worker)\n"
+                "t.start()\n"
+                "t.join()\n"
+                "print('SURVIVED')\n",
+                encoding="utf-8",
+            )
+            _, result = self.execute(
+                root,
+                [
+                    {
+                        "id": "candidate",
+                        "role": "candidate",
+                        "command": ["{python}", str(probe)],
+                        "required_stdout_regex": "^SURVIVED$",
+                        "expectation": "all_clean",
+                    }
+                ],
+            )
+            self.assertEqual(result["qualification_status"], "FAIL")
+            self.assertEqual(result["arms"][0]["observed_status"], "UNDERDETERMINED")
+            self.assertIn(
+                "unhandled exception traceback in stderr",
+                result["arms"][0]["trials"][0]["reasons"],
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe = root / "thread_crash.py"
+            probe.write_text(
+                "import threading\n"
+                "def worker():\n"
+                "    raise AssertionError('expected stderr trace')\n"
+                "t = threading.Thread(target=worker)\n"
+                "t.start()\n"
+                "t.join()\n"
+                "print('SURVIVED')\n",
+                encoding="utf-8",
+            )
+            _, result_expected = self.execute(
+                root,
+                [
+                    {
+                        "id": "candidate",
+                        "role": "candidate",
+                        "command": ["{python}", str(probe)],
+                        "required_stdout_regex": "^SURVIVED$",
+                        "required_stderr_regex": "AssertionError",
+                        "expectation": "all_clean",
+                    }
+                ],
+            )
+            self.assertEqual(result_expected["qualification_status"], "PASS")
+            self.assertEqual(result_expected["arms"][0]["observed_status"], "ALL_CLEAN")
+
+    def test_invalid_utf8_on_exit_zero_is_underdetermined(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe = root / "corrupt_utf8.py"
+            probe.write_text(
+                "import sys\n"
+                "sys.stdout.buffer.write(b'\\xff\\xfe\\nSURVIVED\\n')\n",
+                encoding="utf-8",
+            )
+            _, result = self.execute(
+                root,
+                [
+                    {
+                        "id": "candidate",
+                        "role": "candidate",
+                        "command": ["{python}", str(probe)],
+                        "required_stdout_regex": "^SURVIVED$",
+                        "expectation": "all_clean",
+                    }
+                ],
+            )
+            self.assertEqual(result["qualification_status"], "FAIL")
+            self.assertEqual(result["arms"][0]["observed_status"], "UNDERDETERMINED")
+            self.assertIn(
+                "invalid UTF-8 in stdout",
+                result["arms"][0]["trials"][0]["reasons"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

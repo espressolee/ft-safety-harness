@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
 import os
@@ -26,6 +27,10 @@ from .result import (
 )
 
 _SCAN_LIMIT = 8 * 1024 * 1024
+_UNHANDLED_TRACEBACK_RE = re.compile(
+    r"^(?:Exception in thread .*:|Traceback \(most recent call last\):)",
+    re.MULTILINE,
+)
 
 
 def _utc_now() -> str:
@@ -67,12 +72,25 @@ def _decode_for_marker_scan(data: bytes) -> str:
     )
 
 
-def _scan_text(path: Path) -> tuple[str, bool]:
+def _is_valid_utf8(path: Path) -> bool:
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    try:
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                decoder.decode(block, final=False)
+        decoder.decode(b"", final=True)
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def _scan_text(path: Path) -> tuple[str, bool, bool]:
     size = path.stat().st_size
+    valid_utf8 = _is_valid_utf8(path)
     with path.open("rb") as handle:
         if size <= _SCAN_LIMIT:
             data = handle.read()
-            return _decode_for_marker_scan(data), False
+            return _decode_for_marker_scan(data), False, valid_utf8
         half = _SCAN_LIMIT // 2
         beginning = handle.read(half)
         handle.seek(max(0, size - half))
@@ -80,7 +98,7 @@ def _scan_text(path: Path) -> tuple[str, bool]:
     text = _decode_for_marker_scan(beginning)
     text += "\n<FT_SAFETY_HARNESS_OUTPUT_TRUNCATED_FOR_MARKER_SCAN>\n"
     text += _decode_for_marker_scan(ending)
-    return text, True
+    return text, True, valid_utf8
 
 
 def _terminate_process(proc: subprocess.Popen[Any]) -> None:
@@ -119,6 +137,8 @@ def _classify(
     launch_error: str | None,
     stdout_text: str,
     stderr_text: str,
+    stdout_valid_utf8: bool = True,
+    stderr_valid_utf8: bool = True,
 ) -> tuple[str, list[str]]:
     reasons: list[str] = []
     if launch_error is not None:
@@ -132,6 +152,12 @@ def _classify(
     if return_code not in arm.clean_exit_codes:
         return "HARNESS_ERROR", [f"undeclared nonzero return code: {return_code}"]
 
+    if not stdout_valid_utf8:
+        reasons.append("invalid UTF-8 in stdout")
+    if not stderr_valid_utf8:
+        reasons.append("invalid UTF-8 in stderr")
+    if arm.required_stderr_regex is None and _UNHANDLED_TRACEBACK_RE.search(stderr_text):
+        reasons.append("unhandled exception traceback in stderr")
     if arm.required_stdout_regex and not re.search(
         arm.required_stdout_regex, stdout_text, re.MULTILINE
     ):
@@ -196,8 +222,8 @@ def _run_trial(
                 return_code = proc.returncode
 
     duration_seconds = time.monotonic() - started
-    stdout_text, stdout_scan_truncated = _scan_text(stdout_path)
-    stderr_text, stderr_scan_truncated = _scan_text(stderr_path)
+    stdout_text, stdout_scan_truncated, stdout_valid_utf8 = _scan_text(stdout_path)
+    stderr_text, stderr_scan_truncated, stderr_valid_utf8 = _scan_text(stderr_path)
     outcome, reasons = _classify(
         arm,
         return_code=return_code,
@@ -205,6 +231,8 @@ def _run_trial(
         launch_error=launch_error,
         stdout_text=stdout_text,
         stderr_text=stderr_text,
+        stdout_valid_utf8=stdout_valid_utf8,
+        stderr_valid_utf8=stderr_valid_utf8,
     )
     return {
         "trial": trial_index,
